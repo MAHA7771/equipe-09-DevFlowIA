@@ -11,6 +11,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from src.config import load_config
 from src.models import DiffReport, FileDiff
 
 MAX_DIFF_CHARS = 3000
@@ -19,21 +20,27 @@ PROTECTED_BRANCHES = {"main", "master"}
 
 def _mask(text: str) -> str:
     """Masque le token GitHub dans les messages d'erreur."""
-    token = os.getenv("GITHUB_TOKEN", "")
+    token = load_config().github_token
     return text.replace(token, "****") if token else text
 
 
 def _auth_args() -> list[str]:
     """En-tête d'authentification GitHub (HTTPS) sans stocker le token."""
-    token = os.getenv("GITHUB_TOKEN", "")
-    if not token or os.getenv("GIT_REMOTE_URL"):
+    token = load_config().github_token
+    if not token or os.getenv("GIT_REMOTE_URL"):        # GIT_REMOTE_URL : dépôt local (tests)
         return []
     raw = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     return ["-c", f"http.extraheader=AUTHORIZATION: basic {raw}"]
 
 
 def _remote_url() -> str:
-    return os.getenv("GIT_REMOTE_URL") or f"https://github.com/{os.environ['GITHUB_REPO']}.git"
+    override = os.getenv("GIT_REMOTE_URL")
+    if override:
+        return override
+    repo = load_config().github_repo
+    if not repo or "/" not in repo:
+        raise RuntimeError("GITHUB_REPO manquant ou invalide dans .env (attendu : owner/shop-ecommerce)")
+    return f"https://github.com/{repo}.git"
 
 
 def run_git(repo_path: str, *args: str, check: bool = True, auth: bool = False) -> str:
@@ -60,12 +67,12 @@ def _branch_exists(repo_path: str, branch: str) -> bool:
 
 def prepare_branch(repo_path: str, branch: str, base: str) -> None:
     """Clone ou met à jour le repo, puis crée la branche (ou la réutilise)."""
-    repo = Path(repo_path)
+    repo = Path(repo_path).expanduser()
     if not (repo / ".git").exists():
         repo.parent.mkdir(parents=True, exist_ok=True)
-        cmd = ["git", *_auth_args(), "clone", _remote_url(), str(repo)]
+        cmd = ["git", *_auth_args(), "clone", _remote_url(), str(repo.resolve())]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                           errors="replace", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
         if r.returncode != 0:
             raise RuntimeError(_mask(f"git clone a échoué : {r.stderr.strip()}"))
     else:
