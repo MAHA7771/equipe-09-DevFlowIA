@@ -22,7 +22,7 @@ from src.agent.tools.fs_tools import (
 from src.agent.tools.test_tools import run_tests
 
 
-MAX_ITERATIONS = 15
+MAX_ITERATIONS = 20
 MAX_SECONDS = 300
 
 
@@ -31,7 +31,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List repository files.",
+            "description": (
+                "List repository files. For documentation, inspect only relevant "
+                 "source files, configuration files, and existing documentation. "
+                 "Do not inspect virtual environments, dependencies, caches, or build files."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -90,10 +94,15 @@ TOOLS = [
             "name": "run_tests",
             "description": "Run repository tests.",
             "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            },
+    "type": "object",
+    "properties": {
+        "confirm": {
+            "type": "boolean",
+            "description": "Set to true to run the repository tests."
+        }
+    },
+    "required": ["confirm"],
+},
         },
     },
 ]
@@ -129,11 +138,24 @@ def file_snapshot(repo_path):
     return snapshot
 
 
-def execute_tool(name, arguments, repo_path):
+
+def execute_tool(name, arguments, repo_path, docs_state=None):
     if name == "list_files":
-        return list_files(repo_path, arguments.get("subdir", "."))
+        files = list_files(repo_path, arguments.get("subdir", "."))
+
+        if docs_state is not None:
+            return files[:30]
+
+        return files
 
     if name == "read_file":
+        if docs_state is not None:
+            if docs_state["reads"] >= 5:
+                return "Documentation limit reached: maximum 5 files."
+
+            docs_state["reads"] += 1
+            return read_file(repo_path, arguments["path"])[:2500]
+
         return read_file(repo_path, arguments["path"])
 
     if name == "search_code":
@@ -152,12 +174,14 @@ def execute_tool(name, arguments, repo_path):
     raise ValueError(f"Unknown tool: {name}")
 
 
-def run_agent(task, on_checkpoint=None):
+
+def run_agent(task, on_checkpoint=None, llm=None):
     started = time.monotonic()
     iterations = 0
     changed_files = set()
     explanation = None
-
+    docs_state = {"reads": 0} if task.mode == "docs" else None
+    docs_completed = False
     repo_path = str(Path(task.repo_path).resolve())
 
     if not Path(repo_path).is_dir():
@@ -211,40 +235,66 @@ def run_agent(task, on_checkpoint=None):
 
             before = file_snapshot(repo_path)
 
-            response = chat_completion(messages, tools=TOOLS)
-            message = response.choices[0].message
+            if llm is None:
+                response = chat_completion(messages, tools=TOOLS)
+                message = response.choices[0].message
+                content = message.content or ""
+                tool_calls = message.tool_calls or []
+            else:
+                response = llm.chat(messages, TOOLS)
+                content = response.get("content") or ""
+                tool_calls = response.get("tool_calls") or []
             iterations += 1
 
             assistant_message = {
                 "role": "assistant",
-                "content": message.content or "",
+                "content": content,
             }
 
-            if message.tool_calls:
+            if tool_calls:
                 assistant_message["tool_calls"] = [
-                    call.model_dump()
-                    for call in message.tool_calls
+                    call.model_dump() if hasattr(call, "model_dump") else {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {
+                            "name": call["name"],
+                            "arguments": call.get("arguments", "{}"),
+                        },
+                    }
+                    for call in tool_calls
                 ]
 
             messages.append(assistant_message)
 
-            if not message.tool_calls:
-                summary = message.content or "Task completed."
+            if not tool_calls:
+                summary = content or "Task completed."
                 break
 
-            for call in message.tool_calls:
-                name = call.function.name
-                arguments = json.loads(
-                    call.function.arguments or "{}"
-                )
+            for call in tool_calls:
+                if hasattr(call, "function"):
+                    name = call.function.name
+                    arguments_text = call.function.arguments or "{}"
+                    call_id = call.id
+                else:
+                    name = call["name"]
+                    arguments_text = call.get("arguments", "{}")
+                    call_id = call["id"]
+                arguments = json.loads(arguments_text)
 
                 try:
                     result = execute_tool(
-                        name,
-                        arguments,
-                        repo_path,
-                    )
-
+                            name,
+                           arguments,
+                           repo_path,
+                           docs_state,
+                        )
+                    if task.mode == "docs" and name == "write_file":
+                        if result == "ok":
+                            docs_completed = True
+                            summary = (
+                                f"Documentation generated successfully: "
+                                 f"{arguments['path']}"
+                      ) 
                     if name == "run_tests":
                         tests = {
                             "ran": True,
@@ -265,7 +315,7 @@ def run_agent(task, on_checkpoint=None):
 
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": call.id,
+                    "tool_call_id": call_id,
                     "content": output,
                 })
 
@@ -288,6 +338,8 @@ def run_agent(task, on_checkpoint=None):
 
                 if on_checkpoint:
                     on_checkpoint(f"iter-{iterations}")
+            if docs_completed:
+                break
 
         else:
             raise RuntimeError(

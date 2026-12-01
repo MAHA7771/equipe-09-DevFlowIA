@@ -9,6 +9,7 @@ PATTERNS = [
     ),
     re.compile(r"""(?i)gh[pousr]_[A-Za-z0-9]{20,}"""),
     re.compile(r"""(?i)xox[baprs]-[A-Za-z0-9-]{10,}"""),
+    re.compile(r"""(?i)\bgsk_[A-Za-z0-9]{20,}\b"""),
 ]
 
 IGNORED = {

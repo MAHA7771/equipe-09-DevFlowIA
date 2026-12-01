@@ -1,3 +1,4 @@
+
 SYSTEM_PROMPT = """
 You are DevFlowIA, a software development assistant.
 
@@ -60,14 +61,20 @@ def build_docs_prompt(task):
     destination = destinations.get(kind, "README.md")
 
     return f"""
-Generate the requested documentation.
+Generate {kind} documentation for this repository.
 
-Documentation type: {kind}
 Destination: {destination}
 
-Inspect the repository first.
-Write accurate documentation based on the actual code.
-Do not invent features or endpoints.
+Follow these steps:
+1. Call list_files once to inspect the repository structure.
+2. Read at most 3 relevant source/configuration files.
+3. Do not use search_code unless absolutely necessary.
+4. Do not read the same file twice.
+5. Generate the complete document using write_file.
+6. Do not invent technologies, components, endpoints, or features.
+7. After writing successfully, stop and provide a short summary.
+
+Keep the documentation concise and factual.
 """
 
 

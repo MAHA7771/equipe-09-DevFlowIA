@@ -1,6 +1,6 @@
 from pathlib import Path
 
-MAX_FILE_SIZE = 20_000
+MAX_FILE_SIZE = 5_000
 MAX_RESULTS = 20
 
 
@@ -20,13 +20,25 @@ def list_files(repo_path: str, subdir: str = ".") -> list[str]:
     if not directory.is_dir():
         return []
 
-    ignored = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+    ignored = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    "dist",
+    "build",
+    "coverage",
+}
 
     return [
-        str(file.relative_to(Path(repo_path).resolve()))
+        file.relative_to(Path(repo_path).resolve()).as_posix()
         for file in directory.rglob("*")
         if file.is_file()
-        and not any(part in ignored for part in file.parts)
+        and not any(part in ignored for part in file.relative_to(Path(repo_path).resolve()).parts)
+and not file.name.lower().startswith(".env")
+and file.suffix.lower() not in {".db", ".sqlite", ".sqlite3", ".pyc"}
     ]
 
 
@@ -68,7 +80,10 @@ def search_code(repo_path: str, query: str) -> list[dict]:
 
 
 def write_file(repo_path: str, path: str, content: str) -> str:
-    file_path = _safe_path(repo_path, path)
+    try:
+        file_path = _safe_path(repo_path, path)
+    except ValueError as error:
+        return f"erreur: {error}"
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_text(content, encoding="utf-8")
     return "ok"
