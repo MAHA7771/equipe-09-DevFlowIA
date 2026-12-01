@@ -5,6 +5,7 @@ refs/agent/checkpoints/<task_id>/<n>. La branche ne bouge jamais et les
 références ne sont jamais poussées.
 """
 from datetime import datetime, timezone
+from typing import Optional
 
 from src.git_ops import run_git
 from src.models import Checkpoint
@@ -90,3 +91,18 @@ def restore_checkpoint(repo_path: str, checkpoint_id: str) -> None:
     deleted = run_git(repo_path, "diff", "--name-only", "--diff-filter=D", "HEAD", ref)
     for path in deleted.splitlines():
         run_git(repo_path, "rm", "-q", "-f", "--", path)
+
+
+def restore_latest(repo_path: str, task_id: str) -> Optional[Checkpoint]:
+    """Retour au dernier checkpoint sain (échec de l'agent, §1.5 et §7).
+
+    Appelé par pipeline.py dans le bloc « toute exception ». Renvoie le checkpoint
+    restauré, ou None s'il n'y en avait pas (on remet alors la branche à l'état propre).
+    """
+    cps = list_checkpoints(repo_path, task_id)
+    if not cps:
+        run_git(repo_path, "reset", "--hard", "HEAD")
+        run_git(repo_path, "clean", "-fd")
+        return None
+    restore_checkpoint(repo_path, cps[0].checkpoint_id)
+    return cps[0]
