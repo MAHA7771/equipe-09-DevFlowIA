@@ -24,7 +24,9 @@ class Task(BaseModel):  # §6.2  P1 -> P2
     description: str
     params: dict[str, Any] = Field(default_factory=dict)
     jira_key: Optional[str] = None
-    slack: SlackInfo
+    slack: SlackInfo = Field(default_factory=lambda: SlackInfo(
+        channel_id="", thread_ts="", user_id=""
+    ))
     branch: Optional[str] = None
     repo_path: str
     revision: int = 0
@@ -35,6 +37,9 @@ class AgentTests(BaseModel):
     ran: bool
     passed: bool
     output: str = ""
+
+    def __getitem__(self, key: str):
+        return getattr(self, key)
 
 
 class AgentResult(BaseModel):  # §6.3  P2 -> P1
