@@ -34,8 +34,14 @@ def build_fix_prompt(task, finding):
 You must fix this security finding.
 
 Task: {task.description}
-Finding:
-{finding}
+Finding ID: {finding.finding_id}
+Rule: {finding.rule}
+Severity: {finding.severity}
+File: {finding.file}
+Line: {finding.line}
+Evidence: {finding.evidence}
+Title: {finding.title}
+Recommendation: {finding.recommendation}
 
 Order:
 1. Explain the security problem.

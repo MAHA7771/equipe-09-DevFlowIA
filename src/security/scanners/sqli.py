@@ -1,6 +1,10 @@
+import ast
+import io
 import re
+import tokenize
 from pathlib import Path
 from src.models import Finding
+from src.security.scanners.exposed_secrets import redact_evidence
 
 PATTERNS = [
     re.compile(r"""execute\s*\(\s*f["']""", re.I),
@@ -13,6 +17,39 @@ IGNORED = {
     ".git", ".venv", "venv", "node_modules",
     "__pycache__", "dist", "build"
 }
+
+
+def _without_constant_fstrings(line: str) -> str:
+    """Remove f-strings whose interpolations are all literal constants."""
+    try:
+        tree = ast.parse(line)
+    except SyntaxError:
+        return line
+    spans = []
+    encoded = line.encode("utf-8")
+
+    def char_offset(byte_offset):
+        return len(encoded[:byte_offset].decode("utf-8", errors="ignore"))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        values = [part for part in node.values if isinstance(part, ast.FormattedValue)]
+        if all(isinstance(part.value, ast.Constant) for part in values):
+            spans.append((char_offset(node.col_offset), char_offset(node.end_col_offset)))
+    for start, end in sorted(spans, reverse=True):
+        line = line[:start] + "''" + line[end:]
+    return line
+
+
+def _has_noqa_comment(line: str) -> bool:
+    try:
+        return any(
+            token.type == tokenize.COMMENT and re.search(r"\bnoqa\b", token.string, re.I)
+            for token in tokenize.generate_tokens(io.StringIO(line).readline)
+        )
+    except (tokenize.TokenError, IndentationError):
+        return False
 
 
 def scan(repo_path: str) -> list[Finding]:
@@ -31,7 +68,10 @@ def scan(repo_path: str) -> list[Finding]:
             continue
 
         for number, line in enumerate(lines, start=1):
-            if any(pattern.search(line) for pattern in PATTERNS):
+            if _has_noqa_comment(line):
+                continue
+            candidate = _without_constant_fstrings(line)
+            if any(pattern.search(candidate) for pattern in PATTERNS):
                 findings.append(Finding(
                     finding_id="",
                     rule="sql_injection",
@@ -40,7 +80,7 @@ def scan(repo_path: str) -> list[Finding]:
                     file=str(path.relative_to(root)),
                     line=number,
                     title="Possible SQL query built using string concatenation",
-                    evidence=line.strip()[:300],
+                    evidence=redact_evidence(line.strip()[:300]),
                     recommendation=(
                         "Use parameterized SQL queries instead of "
                         "building SQL statements with user-controlled strings."
