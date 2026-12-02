@@ -1,12 +1,26 @@
 from pathlib import Path
+from pathlib import PureWindowsPath
 
-MAX_FILE_SIZE = 5_000
+MAX_FILE_SIZE = 20_000
 MAX_RESULTS = 20
 
 
 def _safe_path(repo_path: str, path: str = ".") -> Path:
     root = Path(repo_path).resolve()
-    target = (root / path).resolve()
+    requested = Path(path)
+    if requested.is_absolute() or PureWindowsPath(path).is_absolute():
+        raise ValueError("Absolute paths are not allowed")
+
+    unresolved = root / requested
+    current = root
+    for part in requested.parts:
+        if part in {"", "."}:
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Symbolic links are not allowed")
+
+    target = unresolved.resolve()
 
     if target != root and root not in target.parents:
         raise ValueError("Path outside repository is not allowed")
@@ -32,14 +46,24 @@ def list_files(repo_path: str, subdir: str = ".") -> list[str]:
     "coverage",
 }
 
-    return [
-        file.relative_to(Path(repo_path).resolve()).as_posix()
-        for file in directory.rglob("*")
-        if file.is_file()
-        and not any(part in ignored for part in file.relative_to(Path(repo_path).resolve()).parts)
-and not file.name.lower().startswith(".env")
-and file.suffix.lower() not in {".db", ".sqlite", ".sqlite3", ".pyc"}
-    ]
+    root = Path(repo_path).resolve()
+    files = []
+    for file in directory.rglob("*"):
+        if not file.is_file():
+            continue
+        relative = file.relative_to(root)
+        try:
+            _safe_path(repo_path, relative.as_posix())
+        except ValueError:
+            continue
+        if any(part in ignored for part in relative.parts):
+            continue
+        if file.name.lower().startswith(".env"):
+            continue
+        if file.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".pyc"}:
+            continue
+        files.append(relative.as_posix())
+    return files
 
 
 def read_file(repo_path: str, path: str) -> str:

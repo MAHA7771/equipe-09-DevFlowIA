@@ -1,6 +1,7 @@
 import re
 from pathlib import Path
 from src.models import Finding
+from src.security.scanners.exposed_secrets import redact_evidence
 
 PATTERNS = [
     re.compile(r"dangerouslySetInnerHTML", re.I),
@@ -47,7 +48,7 @@ def scan(repo_path: str) -> list[Finding]:
                     file=str(path.relative_to(root)),
                     line=number,
                     title="Potential unsafe HTML rendering",
-                    evidence=line.strip()[:300],
+                    evidence=redact_evidence(line.strip()[:300]),
                     recommendation=(
                         "Avoid inserting untrusted content as HTML. "
                         "Use safe text rendering or sanitize the content."

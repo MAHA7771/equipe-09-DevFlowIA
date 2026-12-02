@@ -1,5 +1,6 @@
 
 import json
+import os
 import time
 import hashlib
 from pathlib import Path
@@ -20,10 +21,34 @@ from src.agent.tools.fs_tools import (
     write_file,
 )
 from src.agent.tools.test_tools import run_tests
+from src.security.scanners.exposed_secrets import redact_evidence
 
 
-MAX_ITERATIONS = 20
+MAX_ITERATIONS = 15
 MAX_SECONDS = 300
+_SECRET_ENV_NAMES = ("GROQ_API_KEY", "GITHUB_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "JIRA_API_TOKEN")
+
+
+def _safe_text(text: str) -> str:
+    text = redact_evidence(text)
+    for name in _SECRET_ENV_NAMES:
+        secret = os.environ.get(name, "")
+        if len(secret) >= 8:
+            text = text.replace(secret, secret[:4] + "****")
+    return text
+
+
+def _safe_error(error: Exception) -> str:
+    return _safe_text(str(error))
+
+
+def _docs_destination(kind: str) -> str:
+    return {
+        "readme": "README.md",
+        "api": "docs/API.md",
+        "architecture": "docs/ARCHITECTURE.md",
+        "install": "docs/INSTALL.md",
+    }.get(kind, "README.md")
 
 
 TOOLS = [
@@ -162,6 +187,8 @@ def execute_tool(name, arguments, repo_path, docs_state=None):
         return search_code(repo_path, arguments["query"])
 
     if name == "write_file":
+        if docs_state is not None and arguments["path"].replace("\\", "/") != docs_state["destination"]:
+            return f"Documentation must be written to {docs_state['destination']}."
         return write_file(
             repo_path,
             arguments["path"],
@@ -175,12 +202,13 @@ def execute_tool(name, arguments, repo_path, docs_state=None):
 
 
 
-def run_agent(task, on_checkpoint=None, llm=None):
+def run_agent(task, on_checkpoint=None, llm=None) -> AgentResult:
     started = time.monotonic()
     iterations = 0
     changed_files = set()
     explanation = None
-    docs_state = {"reads": 0} if task.mode == "docs" else None
+    docs_state = ({"reads": 0, "destination": _docs_destination(task.params.get("kind", "readme"))}
+                  if task.mode == "docs" else None)
     docs_completed = False
     repo_path = str(Path(task.repo_path).resolve())
 
@@ -198,7 +226,14 @@ def run_agent(task, on_checkpoint=None, llm=None):
 
     # Build the correct prompt according to the task mode.
     if task.mode == "fix":
-        finding = get_finding(task.params["finding_id"])
+        try:
+            finding = get_finding(task.params["finding_id"])
+        except Exception as error:
+            return AgentResult(
+                task_id=task.task_id, status="failed", summary="", explanation=None,
+                files_changed=[], tests={"ran": False, "passed": False, "output": ""},
+                error=_safe_error(error), iterations=0,
+            )
         user_prompt = build_fix_prompt(task, finding)
     else:
         user_prompt = build_user_prompt(task)
@@ -244,6 +279,8 @@ def run_agent(task, on_checkpoint=None, llm=None):
                 response = llm.chat(messages, TOOLS)
                 content = response.get("content") or ""
                 tool_calls = response.get("tool_calls") or []
+            if time.monotonic() - started >= MAX_SECONDS:
+                raise TimeoutError("Agent exceeded the 5-minute limit")
             iterations += 1
 
             assistant_message = {
@@ -288,8 +325,11 @@ def run_agent(task, on_checkpoint=None, llm=None):
                            repo_path,
                            docs_state,
                         )
+                    if time.monotonic() - started >= MAX_SECONDS:
+                        raise TimeoutError("Agent exceeded the 5-minute limit")
                     if task.mode == "docs" and name == "write_file":
-                        if result == "ok":
+                        if (result == "ok" and
+                                arguments["path"].replace("\\", "/") == docs_state["destination"]):
                             docs_completed = True
                             summary = (
                                 f"Documentation generated successfully: "
@@ -342,9 +382,7 @@ def run_agent(task, on_checkpoint=None, llm=None):
                 break
 
         else:
-            raise RuntimeError(
-                "Maximum of 15 iterations reached"
-            )
+            raise RuntimeError("Maximum of 15 iterations reached")
 
         if not tests["ran"] and changed_files:
             result = run_tests(repo_path)
@@ -355,13 +393,16 @@ def run_agent(task, on_checkpoint=None, llm=None):
                 "output": result["output"],
             }
 
+        if time.monotonic() - started >= MAX_SECONDS:
+            raise TimeoutError("Agent exceeded the 5-minute limit")
+
         return AgentResult(
             task_id=task.task_id,
             status="success",
-            summary=summary,
-            explanation=summary if task.mode == "fix" else None,
+            summary=_safe_text(summary),
+            explanation=_safe_text(summary) if task.mode == "fix" else None,
             files_changed=sorted(changed_files),
-            tests=tests,
+            tests={**tests, "output": _safe_text(tests.get("output", ""))},
             error=None,
             iterations=iterations,
         )
@@ -370,10 +411,10 @@ def run_agent(task, on_checkpoint=None, llm=None):
         return AgentResult(
             task_id=task.task_id,
             status="failed",
-            summary=summary,
+            summary=_safe_text(summary),
             explanation=explanation,
             files_changed=sorted(changed_files),
-            tests=tests,
-            error=str(error),
+            tests={**tests, "output": _safe_text(tests.get("output", ""))},
+            error=_safe_error(error),
             iterations=iterations,
         )

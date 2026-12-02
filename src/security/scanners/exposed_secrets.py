@@ -26,9 +26,48 @@ SAFE_VALUES = {
     "none",
 }
 
+PLACEHOLDER_VALUES = {
+    "your-key-here", "your_api_key_here", "your-secret-here", "sk-xxxx",
+    "sk-your-key-here", "replace-with-your-key", "your-token-here",
+}
+
+TOKEN_PATTERN = re.compile(
+    r"(?i)\b(?:gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{12,})\b"
+)
+ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|secret|password)\s*([:=])\s*"
+    r"(['\"])([^'\"]{8,})(['\"])?"
+)
+
 
 def mask_secret(value: str) -> str:
     return value[:4] + "****"
+
+
+def redact_evidence(text: str) -> str:
+    """Mask token-shaped values and secret assignments in source snippets."""
+    text = TOKEN_PATTERN.sub(lambda match: mask_secret(match.group(0)), text)
+    return ASSIGNMENT_PATTERN.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{match.group(3)}"
+                   f"{mask_secret(match.group(4))}{match.group(5) or match.group(3)}",
+        text,
+    )
+
+
+def _is_placeholder(value: str, path: Path) -> bool:
+    normalized = value.strip().lower()
+    if normalized in SAFE_VALUES or normalized in PLACEHOLDER_VALUES:
+        return True
+    if "<" in normalized and ">" in normalized:
+        return True
+    if path.name.lower().startswith(".env.example"):
+        return True
+    if path.name.lower().startswith("readme") or any(
+        part.lower() == "docs" for part in path.parts
+    ):
+        return True
+    return False
 
 
 def scan(repo_path: str) -> list[Finding]:
@@ -64,7 +103,7 @@ def scan(repo_path: str) -> list[Finding]:
                         else match.group(0)
                     )
 
-                    if value.lower() in SAFE_VALUES:
+                    if _is_placeholder(value, path):
                         continue
 
                     findings.append(Finding(
