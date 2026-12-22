@@ -8,11 +8,13 @@ Règles de sécurité (§1.5) :
 """
 import base64
 import os
+import re
 import subprocess
 from pathlib import Path
 
 from src.config import load_config
 from src.models import DiffReport, FileDiff
+from src.security.scanners.exposed_secrets import mask_secret, redact_evidence
 
 MAX_DIFF_CHARS = 3000
 PROTECTED_BRANCHES = {"main", "master"}
@@ -22,6 +24,22 @@ def _mask(text: str) -> str:
     """Masque le token GitHub dans les messages d'erreur."""
     token = load_config().github_token
     return text.replace(token, "****") if token else text
+
+
+_SECRET_NAME = r"[\w-]*(?:key|secret|token|password|passwd|pwd)[\w-]*"
+# nom = "valeur" ou "nom": "valeur" (SECRET_KEY, DB_PASSWORD, ...)
+_QUOTED = re.compile(rf"""(?i)({_SECRET_NAME}["']?\s*[:=]\s*["'])([^"'\n]{{4,}})""")
+# lignes de type .env, sans guillemets : NOM=valeur
+_DOTENV = re.compile(
+    r"(?m)^([+\- ]?(?:export )?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PWD)[A-Z0-9_]*=)([^\s\"'(]{4,})")
+
+
+def mask_diff(text: str) -> str:
+    """Masque les secrets d'un diff avant envoi à Slack et Jira (§1.5)."""
+    for pattern in (_QUOTED, _DOTENV):
+        text = pattern.sub(
+            lambda m: m[1] + (m[2] if m[2].endswith("****") else mask_secret(m[2])), text)
+    return redact_evidence(text)
 
 
 def _auth_args() -> list[str]:
@@ -99,7 +117,7 @@ def get_diff(repo_path: str, task_id: str) -> DiffReport:
         files.append(FileDiff(path=path,
                               additions=int(add) if add.isdigit() else 0,   # binaire : "-"
                               deletions=int(dele) if dele.isdigit() else 0))
-    text = run_git(repo_path, "diff", "--cached")
+    text = mask_diff(run_git(repo_path, "diff", "--cached"))     # avant la troncature
     if len(text) > MAX_DIFF_CHARS:
         text = text[:MAX_DIFF_CHARS] + "\n... (diff tronqué)"
     return DiffReport(task_id=task_id, files=files, diff_text=text)
