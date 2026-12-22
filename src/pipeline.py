@@ -290,4 +290,6 @@ def restore(task_id: str, checkpoint_id: str) -> str:
     with _WORKSPACE:
         _checkout_task_branch(task)
         checkpoints.restore_checkpoint(task.repo_path, checkpoint_id)
+        # L'état restauré devient la référence : « Approuver » / « Rejeter » repartent de lui.
+        checkpoints.create_checkpoint(task.repo_path, task_id, "agent_done_restore")
     return f"Espace de travail de {task_id} restauré au checkpoint {checkpoint_id}."
