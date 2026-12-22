@@ -5,6 +5,7 @@ Le clone de travail est unique : un verrou met les tâches en file d'attente, et
 tâche est reconstruit depuis ses checkpoints avant chaque décision.
 """
 import os
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from src.config import load_config
 from src.models import (AgentResult, DiffReport, Finding, ReviewDecision, Score,
                         SecurityReport, Task)
 from src.security.score import compute_score, count_by_severity
+from src.security.scanners.exposed_secrets import mask_secret, redact_evidence
 
 # --- P2 : vrais modules si disponibles, sinon faux temporaires -----------------------------
 STUBS_IN_USE: list[str] = []
@@ -46,6 +48,21 @@ _DECISION_LOCK = threading.Lock()
 _deciding: set[str] = set()             # anti double-clic sur Approuver / Rejeter
 _SECRET_VARS = ("GITHUB_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "JIRA_API_TOKEN", "GROQ_API_KEY")
 
+_SECRET_ASSIGN = re.compile(
+    r"""(?i)\b([\w.-]*(?:api[_-]?key|access[_-]?token|token|secret|passw(?:or)?d|pwd)[\w.-]*)"""
+    r"""(\s*[:=]\s*)(['"])([^'"\n]{8,})\3"""
+)
+
+
+def mask_secrets_in_text(text: str) -> str:
+    """Masque les secrets d'un texte (diff, message) avant envoi vers Slack ou Jira."""
+    text = _mask(redact_evidence(text))
+    return _SECRET_ASSIGN.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{mask_secret(m.group(4))}{m.group(3)}", text)
+
+
+def _masked_diff(diff: DiffReport) -> DiffReport:
+    return diff.model_copy(update={"diff_text": mask_secrets_in_text(diff.diff_text)})
 
 class AgentFailed(RuntimeError):
     pass
@@ -165,6 +182,10 @@ def _fail(task: Task, exc: Exception) -> None:
     try:
         task_store.update_status(task.task_id, task_store.FAILED)
         if task.jira_key:
+            try:
+                jira_client.transition(task.jira_key, "in_progress")
+            except Exception as transition_exc:
+                print(f"[pipeline] transition En cours impossible : {_mask(str(transition_exc))}")
             jira_client.add_comment(task.jira_key, f"Échec de l'agent : {msg}")
             jira_client.add_label(task.jira_key, "agentfailed")
     except Exception as jira_exc:
@@ -180,9 +201,12 @@ def _work_and_review(task: Task) -> None:
     if result.status == "failed":
         raise AgentFailed(result.error or "échec de l'agent")
     checkpoints.create_checkpoint(repo, task.task_id, f"agent_done_r{task.revision}")
-    diff = git_ops.get_diff(repo, task.task_id)
+    diff = _masked_diff(git_ops.get_diff(repo, task.task_id))
     jira_client.add_comment(task.jira_key, _review_comment(result, diff))
-    jira_client.transition(task.jira_key, "done")
+    try:
+        jira_client.transition(task.jira_key, "done")
+    except Exception as transition_exc:
+        print(f"[pipeline] transition Terminé impossible : {_mask(str(transition_exc))}")
     task_store.update_status(task.task_id, task_store.AWAITING_REVIEW, summary=result.summary)
     review.post_review_request(task, result, diff)
 
@@ -205,7 +229,10 @@ def start_task(task: Task) -> None:
                 task_store.save_report(report)
                 _say_audit(task, report)
                 jira_client.add_comment(task.jira_key, format_report(report))
-                jira_client.transition(task.jira_key, "done")
+                try:
+                    jira_client.transition(task.jira_key, "done")
+                except Exception as transition_exc:
+                    print(f"[pipeline] transition Terminé impossible : {_mask(str(transition_exc))}")
                 task_store.update_status(task.task_id, task_store.COMPLETED,
                                          summary=f"Score {report.score.value}/100 ({report.score.grade})")
             elif task.mode in ("ask", "analyze"):
@@ -220,7 +247,10 @@ def start_task(task: Task) -> None:
                     text = _format_findings(analyze_code(task.repo_path))
                 _say(task, text)
                 jira_client.add_comment(task.jira_key, text)
-                jira_client.transition(task.jira_key, "done")
+                try:
+                    jira_client.transition(task.jira_key, "done")
+                except Exception as transition_exc:
+                    print(f"[pipeline] transition Terminé impossible : {_mask(str(transition_exc))}")
                 task_store.update_status(task.task_id, task_store.COMPLETED, summary=text[:200])
             else:
                 raise ValueError(f"Mode inconnu : {task.mode}")
@@ -271,7 +301,10 @@ def _approve(task: Task) -> None:
 def _reject(task: Task, feedback: str) -> None:
     revision = task.revision + 1
     task_store.update_status(task.task_id, task_store.IN_PROGRESS, revision=revision, feedback=feedback)
-    jira_client.transition(task.jira_key, "in_progress")
+    try:
+        jira_client.transition(task.jira_key, "in_progress")
+    except Exception as transition_exc:
+        print(f"[pipeline] transition En cours impossible : {_mask(str(transition_exc))}")
     jira_client.add_comment(task.jira_key, f"Rejeté (révision {revision}) : {feedback}")
     task = task_store.get_task(task.task_id)
     _say(task, f":arrows_counterclockwise: L'agent retravaille {task.task_id} avec ton commentaire.")

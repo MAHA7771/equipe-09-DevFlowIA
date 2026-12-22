@@ -140,3 +140,37 @@ def test_decision_ignoree_si_rien_a_valider(env):
     P.start_task(new_task("audit", "audit"))                 # completed : pas de validation
     P.on_review_decision(decision("approved"))
     assert not of(env, "git.commit")
+
+def test_echec_remet_l_issue_en_cours(env):
+    env.fail = True
+    P.start_task(new_task())
+    assert of(env, "jira.transition")[-1] == "in_progress"      # §6.1 : failed = En cours + agentfailed
+
+
+@pytest.mark.parametrize("line", [
+    '-PAYMENT_API_KEY = "demo_9f8e7d6c5b4a39281706"',
+    '-SECRET_KEY = "supersecretvalue123"',
+    '-DB_PASSWORD="hunter2hunter2"',
+    "-token: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789'",
+])
+def test_masquage_des_secrets_dans_le_texte(line):
+    out = P.mask_secrets_in_text(line)
+    assert "****" in out
+    for leaked in ("9f8e7d6c5b4a", "supersecretvalue", "hunter2hunter2", "abcdefghijklmnop"):
+        assert leaked not in out
+
+
+def test_masquage_ignore_le_code_sans_secret():
+    ok = '+PAYMENT_API_KEY = os.getenv("PAYMENT_API_KEY")'
+    assert P.mask_secrets_in_text(ok) == ok
+
+
+def test_diff_masque_avant_jira_et_slack(env, monkeypatch):
+    secret_diff = DiffReport(task_id="T-0001", files=[FileDiff(path="main.py", additions=1, deletions=1)],
+                             diff_text='-PAYMENT_API_KEY = "demo_9f8e7d6c5b4a39281706"\n+PAYMENT_API_KEY = os.getenv("K")')
+    monkeypatch.setattr(P.git_ops, "get_diff", lambda repo, tid: secret_diff)
+    seen = []
+    monkeypatch.setattr(P.review, "post_review_request", lambda t, r, d: seen.append(d.diff_text))
+    P.start_task(new_task())
+    assert seen and "9f8e7d6c5b4a" not in seen[0] and "demo****" in seen[0]
+    assert not any("9f8e7d6c5b4a" in c for c in of(env, "jira.comment"))
